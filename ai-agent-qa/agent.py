@@ -8,7 +8,7 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 # ---------------- CONFIG ----------------
-HF_TOKEN = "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"
+HF_TOKEN = ""
 TARGET_DIR = "/home/faiyazbinhashem/my-projects/selenium-test-app/src"
 BASE_URL = "http://localhost:4200"
 MODEL_ID = "Qwen/Qwen2.5-Coder-32B-Instruct"
