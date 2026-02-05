@@ -1,140 +1,170 @@
 import time
 import os
-import sys
+import json
 import subprocess
 import webbrowser
 from huggingface_hub import InferenceClient
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
 
 # ---------------- CONFIG ----------------
 HF_TOKEN = ""
 TARGET_DIR = "/home/faiyazbinhashem/my-projects/selenium-test-app/src"
-BASE_URL = "http://localhost:4200"
+BASE_URL = "http://localhost:4200"  # This is the URL the AI MUST use
 MODEL_ID = "Qwen/Qwen2.5-Coder-32B-Instruct"
-GENERATED_TEST_FILE = "test_suite_generated.py"
-REPORT_FILE = "qa_report.html"
-HUMAN_DELAY_SECONDS = 10
+TEST_PLAN_FILE = "ai_test_plan.json"
+REPORT_DIR = "qa_reports"
+HUMAN_DELAY = 2
 
 client = InferenceClient(token=HF_TOKEN)
 
-# ---------------- HELPERS ----------------
+# ---------------- CORE AI HELPERS ----------------
 
-def clean_ai_output(text: str) -> str:
-  text = text.strip()
+def ask_ai(prompt):
+  try:
+    response = client.chat_completion(
+      model=MODEL_ID,
+      messages=[{"role": "user", "content": prompt}],
+      max_tokens=3000,
+      temperature=0.1
+    )
+    return response.choices[0].message.content
+  except Exception as e:
+    print(f"⚠️ API Error: {e}")
+    return ""
+
+def clean_code(text):
   if "```" in text:
     parts = text.split("```")
     for part in parts:
       p = part.strip()
-      if p.startswith("python") or p.startswith("html"):
-        return p.replace("python", "", 1).replace("html", "", 1).strip()
-      if "import " in p or "<" in p:
+      if any(p.startswith(lang) for lang in ["python", "html", "json"]):
+        return p.split("\n", 1)[1].rsplit("\n", 1)[0].strip() if "\n" in p else p
+      if "import " in p or "{" in p or "<" in p:
         return p
-  return text
+  return text.strip()
 
-class SurgicalAgent(FileSystemEventHandler):
+class ModularQAAgent:
   def __init__(self):
-    super().__init__()
-    self.processing_files = set()
-    self.initialize_project()
+    self.project_context = ""
+    if not os.path.exists(REPORT_DIR):
+      os.makedirs(REPORT_DIR)
 
-  def ask_ai(self, prompt):
-    try:
-      response = client.chat_completion(
-        model=MODEL_ID,
-        messages=[{"role": "user", "content": prompt}],
-        max_tokens=3000,
-        temperature=0.0 # Set to 0 for maximum strictness/reproducibility
-      )
-      return response.choices[0].message.content
-    except Exception as e:
-      print(f"⚠️ API Error: {e}")
-      return ""
-
-  def initialize_project(self):
-    print("🔍 Initializing: Adding IDs only (Surgical Mode)...")
-    for root, _, files in os.walk(TARGET_DIR):
-      for file in files:
-        if file.endswith(".html"):
-          full_path = os.path.join(root, file)
-          comp_name = os.path.basename(os.path.dirname(full_path))
-          self.mutate_source_code(full_path, comp_name)
-
-  def on_modified(self, event):
-    if event.is_directory or any(x in event.src_path for x in ["node_modules", "agent-env"]):
-      return
-    if event.src_path in self.processing_files:
-      return
-    if event.src_path.endswith((".html", ".ts")):
-      comp_name = os.path.basename(os.path.dirname(event.src_path))
-      self.autonomous_workflow(event.src_path, comp_name)
-
-  def mutate_source_code(self, file_path, comp_name):
-    self.processing_files.add(file_path)
-    try:
-      with open(file_path, "r", encoding="utf-8") as f:
-        original_html = f.read()
-
-      # STERN INSTRUCTIONS TO PREVENT EXTRA CODE
-      prompt = f"""
-            Task: Add unique 'id' attributes to existing HTML tags.
-
-            STRICT PROHIBITIONS:
-            1. DO NOT add any new HTML tags (no extra divs, spans, or buttons).
-            2. DO NOT change existing text content or Angular bindings.
-            3. DO NOT remove any existing attributes.
-            4. ONLY add 'id' attributes prefixed with '{comp_name}-' to interactive elements.
-
-            Return ONLY the updated HTML. If no changes are needed, return the original HTML exactly.
-
-            ORIGINAL HTML:
-            {original_html}
-            """
-
-      mutated_html = clean_ai_output(self.ask_ai(prompt))
-
-      # Validation: Only write if the AI didn't hallucinate "I updated the code for you" text
-      if mutated_html and "<" in mutated_html and len(mutated_html) >= len(original_html):
-        with open(file_path, "w", encoding="utf-8") as f:
-          f.write(mutated_html)
-    finally:
-      self.processing_files.discard(file_path)
-
-  def autonomous_workflow(self, trigger_path, comp_name):
-    if trigger_path.endswith(".html"):
-      self.mutate_source_code(trigger_path, comp_name)
-
-    context = ""
+  def scan_project(self):
+    """Phase 1: Deep scan and categorized Test Plan generation."""
+    print("\n🔍 Scanning project files...")
+    context = []
     for root, _, files in os.walk(TARGET_DIR):
       for file in files:
         if file.endswith((".html", ".ts")) and "node_modules" not in root:
-          with open(os.path.join(root, file), "r") as f:
-            context += f"\nFILE: {file}\n{f.read()}\n"
+          with open(os.path.join(root, file), "r", encoding="utf-8") as f:
+            context.append(f"--- FILE: {file} ---\n{f.read()}")
+    self.project_context = "\n".join(context)
 
+    print("🧠 AI is categorizing test cases into modules...")
     prompt = f"""
-        Write a Python PyTest Selenium script for {BASE_URL}.
-        Use 'time.sleep({HUMAN_DELAY_SECONDS})' after every click and send_keys.
-        CRITICAL: Use 'password' instead of 'pass'. Use By.ID ONLY.
-        Context:
-        {context}
+        Analyze these Angular files. Return a valid JSON object grouped by 'modules' (e.g., Login, Dashboard, Profile).
+        Each module should contain its relevant test cases.
+        Format:
+        {{
+          "modules": [
+            {{
+              "module_name": "Login",
+              "test_cases": [{{"id": "TC1", "desc": "Valid Login"}}]
+            }}
+          ]
+        }}
+        Context: {self.project_context}
         """
+    plan_raw = clean_code(ask_ai(prompt))
+    with open(TEST_PLAN_FILE, "w") as f:
+      f.write(plan_raw)
+    print(f"📋 Categorized Test Plan generated: {TEST_PLAN_FILE}")
 
-    test_code = clean_ai_output(self.ask_ai(prompt))
-    if test_code:
-      with open(GENERATED_TEST_FILE, "w") as f:
-        f.write(test_code)
-      print(f"🚀 Running Tests...")
-      subprocess.run(["pytest", GENERATED_TEST_FILE, "-v", f"--html={REPORT_FILE}", "--self-contained-html"])
-      webbrowser.open(f"file://{os.path.abspath(REPORT_FILE)}")
+  def mutate_project(self):
+    """Phase 2: Surgical ID Injection."""
+    print("\n🧬 Starting Surgical Mutation...")
+    for root, _, files in os.walk(TARGET_DIR):
+      for file in files:
+        if file.endswith(".html"):
+          path = os.path.join(root, file)
+          comp_name = os.path.basename(os.path.dirname(path))
+          with open(path, "r", encoding="utf-8") as f:
+            html = f.read()
+          prompt = f"Add 'id' attributes prefixed with '{comp_name}-' to interactive tags only. Return ONLY HTML:\n{html}"
+          mutated = clean_code(ask_ai(prompt))
+          if mutated and "<" in mutated:
+            with open(path, "w") as f: f.write(mutated)
+            print(f"  ✅ Updated: {file}")
 
-# ----------------- MAIN -----------------
+  def run_modular_execution(self):
+    """Phase 3: User picks a module to generate and run."""
+    if not os.path.exists(TEST_PLAN_FILE):
+      print("❌ Run 'Scan' first.")
+      return
+
+    with open(TEST_PLAN_FILE, "r") as f:
+      plan = json.load(f)
+
+    print("\n📦 Available Test Modules:")
+    for idx, mod in enumerate(plan['modules']):
+      print(f"{idx + 1}. {mod['module_name']} ({len(mod['test_cases'])} tests)")
+
+    user_input = input("\nSelect module number: ")
+    if not user_input: return
+    choice = int(user_input) - 1
+    selected_mod = plan['modules'][choice]
+    mod_name = selected_mod['module_name'].lower().replace(" ", "_")
+
+    print(f"🚀 Generating script for: {selected_mod['module_name']}...")
+
+    # KEY FIX: Strictly defining the BASE_URL in the prompt
+    prompt = f"""
+        Write a Python PyTest Selenium script for the {selected_mod['module_name']} module.
+
+       STRICT RULES:
+        1. BASE_URL = "{BASE_URL}"
+        2. PRE-CONDITION: If this module is NOT 'Login', the 'setup' fixture MUST:
+           - Navigate to BASE_URL.
+
+        CRITICAL FIX FOR LOGIN STATE:
+        1. If the module is NOT 'Login', the 'setup' fixture MUST:
+           - Go to {BASE_URL}
+           - Find 'login-email-input' and type 'admin'.
+           - Find 'login-password-input' and type '1234'.
+           - Click 'login-submit-btn'.
+           - MUST USE WebDriverWait to wait for the URL to change to '/dashboard' or for a dashboard element to appear.
+        2. DO NOT just check page_source immediately.
+        3. Use 'time.sleep(2)' between steps so I can watch.
+           - Log in using 'admin' / '1234' (find the correct IDs in context).
+           - Wait for the Dashboard to load BEFORE starting tests.
+        3. Use ONLY By.ID.
+        4. Use 'time.sleep({HUMAN_DELAY})' after actions.
+
+        Test Cases: {json.dumps(selected_mod['test_cases'])}
+        Context: {self.project_context}
+        """
+    script = clean_code(ask_ai(prompt))
+    script_path = f"test_{mod_name}.py"
+    report_path = os.path.join(REPORT_DIR, f"report_{mod_name}.html")
+
+    with open(script_path, "w") as f:
+      f.write(script)
+
+    print(f"🧪 Executing {mod_name} suite...")
+    subprocess.run(["pytest", script_path, "-v", f"--html={report_path}", "--self-contained-html"])
+    webbrowser.open(f"file://{os.path.abspath(report_path)}")
+
+# ----------------- CLI -----------------
+
 if __name__ == "__main__":
-  observer = Observer()
-  observer.schedule(SurgicalAgent(), TARGET_DIR, recursive=True)
-  observer.start()
-  print(f"🤖 Surgical ID Agent Active (No extra code allowed)...")
-  try:
-    while True: time.sleep(1)
-  except KeyboardInterrupt:
-    observer.stop()
-  observer.join()
+  agent = ModularQAAgent()
+  while True:
+    print("\n--- MODULAR AI QA COMMAND CENTER ---")
+    print("1. [SCAN] Discovery & Categorize Plan")
+    print("2. [MUTATE] Prepare IDs")
+    print("3. [RUN] Select & Execute Module")
+    print("4. Exit")
+    cmd = input("\nChoice: ")
+    if cmd == "1": agent.scan_project()
+    elif cmd == "2": agent.mutate_project()
+    elif cmd == "3": agent.run_modular_execution()
+    elif cmd == "4": break
